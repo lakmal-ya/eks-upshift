@@ -1,0 +1,90 @@
+name: Upshift
+
+on:
+  workflow_dispatch:
+    inputs:
+      cluster_name:
+        description: "EKS cluster name"
+        required: true
+      aws_region:
+        description: "AWS region the cluster lives in"
+        required: true
+      target_version:
+        description: "Target Kubernetes version, e.g. 1.29 (must be exactly one minor version above current)"
+        required: true
+      node_groups:
+        description: "Comma-separated node group names to migrate, in order"
+        required: true
+        default: "general,spot"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: ${{ inputs.aws_region }}
+  CLUSTER_NAME: ${{ inputs.cluster_name }}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Run preflight checks
+        run: bash scripts/preflight.sh "$CLUSTER_NAME" "${{ inputs.target_version }}"
+
+  # Gate: requires manual approval via the "eks-upgrade-approval" GitHub
+  # Environment (configure required reviewers in repo Settings > Environments).
+  # Once approved here, the rest of the pipeline runs unattended.
+  upgrade-control-plane:
+    needs: preflight
+    runs-on: ubuntu-latest
+    environment: eks-upgrade-approval
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Upgrade control plane
+        run: bash scripts/upgrade-control-plane.sh "$CLUSTER_NAME" "${{ inputs.target_version }}"
+
+  upgrade-addons:
+    needs: upgrade-control-plane
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Upgrade core add-ons (vpc-cni, coredns, kube-proxy)
+        run: bash scripts/upgrade-addons.sh "$CLUSTER_NAME" "${{ inputs.target_version }}"
+
+  # Uses AWS's native managed node group rolling update (see
+  # scripts/migrate-nodegroup.sh), which is a plain EKS control-plane API
+  # call - no kubectl / cluster network access needed, so this runs on a
+  # normal GitHub-hosted runner same as the other jobs.
+  migrate-nodegroups:
+    needs: upgrade-addons
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ inputs.aws_region }}
+      - name: Migrate node groups sequentially
+        run: |
+          # NOTE: don't name this array GROUPS - it's a reserved bash special
+          # variable (holds the current user's group IDs); assigning to it
+          # silently fails and aborts the whole step under `set -e`.
+          IFS=',' read -ra NODEGROUPS <<< "${{ inputs.node_groups }}"
+          for ng in "${NODEGROUPS[@]}"; do
+            ng_trimmed=$(echo "$ng" | xargs)
+            bash scripts/migrate-nodegroup.sh "$CLUSTER_NAME" "$ng_trimmed" "${{ inputs.target_version }}"
+          done
